@@ -29,8 +29,13 @@ $script:InboxDir   = Join-Path $script:TestDir 'inbox'
 $script:ConfigPath = Join-Path $script:TestDir 'config.json'
 $script:StatusPath = Join-Path $script:InboxDir 'status.json'
 $script:LogPath    = Join-Path $script:TestDir 'log.txt'
+$script:BeatDir    = Join-Path $script:TestDir 'beat'
 function Open-HKLM { throw 'tests: no registry' }
 function Get-TaskService { throw 'tests: no Task Scheduler' }
+# Request owners are checked with Windows file security, which doesn't exist here: trust them by
+# default, and the owner-check tests below switch this off.
+$script:TrustRequests = $true
+function Test-RequestWriterTrusted([string]$Path) { return $script:TrustRequests }
 
 $script:Failed = 0
 function Assert-Equal([string]$Name, $Actual, $Expected) {
@@ -315,6 +320,51 @@ Assert-Equal 'helper report: running' (Format-HelperState $h0.AddSeconds(-10) $h
 Assert-Equal 'helper report: stale' (Format-HelperState $h0.AddSeconds(-200) $h0) 'not answering (restarts within 2 minutes)'
 Assert-Equal 'helper report: none' (Format-HelperState $null $h0) 'not running (starts again within a minute)'
 
+# ---------------------------------------------------------------- IPv6 DNS that Windows refuses
+# Refused-IPv6 record (file based, one line per adapter and IPv6 list).
+Assert-Equal 'dns v6: nothing refused before any attempt' (Test-DnsV6Refused 'g1' '2001:db8::1') $false
+Add-DnsV6Refused 'g1' '2001:db8::1'
+Add-DnsV6Refused 'g1' '2001:db8::1'
+Assert-Equal 'dns v6: refusal remembered for that exact list' (Test-DnsV6Refused 'g1' '2001:db8::1') $true
+Assert-Equal 'dns v6: a changed IPv6 list is tried again' (Test-DnsV6Refused 'g1' '2001:db8::2') $false
+Assert-Equal 'dns v6: another adapter is not affected' (Test-DnsV6Refused 'g2' '2001:db8::1') $false
+Assert-Equal 'dns v6: stored only once' (@([IO.File]::ReadAllLines((Get-DnsV6RefusedPath))).Count) 1
+Remove-Item -LiteralPath (Get-DnsV6RefusedPath) -Force
+
+# The real Ensure-Dns (defined in Lib mode, before the stub below), with the network cmdlets faked.
+# Windows here refuses IPv6 DNS on the adapter, like the ISP case in the bug report.
+$script:NetV4 = @('10.0.0.1'); $script:NetV6 = @('2001:db8::1'); $script:SetLog = @(); $script:AcceptV6 = $false
+function Get-NetAdapter { [CmdletBinding()] param() [pscustomobject]@{ Name = 'Ethernet'; ifIndex = 7; InterfaceGuid = 'test-guid-1'; Status = 'Up' } }
+function Get-DnsClientServerAddress {
+    [CmdletBinding()] param($InterfaceIndex)
+    @([pscustomobject]@{ AddressFamily = 2; ServerAddresses = $script:NetV4 }, [pscustomobject]@{ AddressFamily = 23; ServerAddresses = $script:NetV6 })
+}
+function Set-DnsClientServerAddress {
+    [CmdletBinding()] param($InterfaceIndex, $ServerAddresses)
+    $script:SetLog += ,@($ServerAddresses)
+    $v6 = @($ServerAddresses | Where-Object { $_ -like '*:*' })
+    if ($v6.Count -gt 0 -and -not $script:AcceptV6) { throw 'tests: IPv6 DNS refused on this adapter' }
+    $script:NetV4 = @($ServerAddresses | Where-Object { $_ -notlike '*:*' })
+    if ($v6.Count -gt 0) { $script:NetV6 = $v6 }
+}
+function Get-WantedDns([string]$Level) { return ,$script:DnsStandard }
+$script:LogPath = Join-Path $script:TestDir 'dns-log.txt'
+$dnsState = [pscustomobject]@{ Level = 'Standard' }
+$v4Want = '185.228.168.10,185.228.169.11'
+$c1 = Ensure-Dns $dnsState
+Assert-Equal 'dns: first run tries IPv6 once, then IPv4 only' @($c1, $script:SetLog.Count, (@($script:NetV4) -join ',')) @($true, 2, $v4Want)
+Assert-Equal 'dns: refusal is logged as not filtered' ([bool]((Get-Content -LiteralPath $script:LogPath -Raw) -match 'NOT filtered')) $true
+$c2 = Ensure-Dns $dnsState
+Assert-Equal 'dns: refused IPv6 is not retried every run' @($c2, $script:SetLog.Count) @($false, 2)
+$script:NetV6 = @('2001:db8::2')
+$c3 = Ensure-Dns $dnsState
+Assert-Equal 'dns: a changed ISP IPv6 list is tried again' @($c3, $script:SetLog.Count) @($true, 4)
+$script:AcceptV6 = $true; $script:NetV6 = @('2001:db8::9')
+$c4 = Ensure-Dns $dnsState
+Assert-Equal 'dns: accepted IPv6 is set in one call and not recorded' @($c4, $script:SetLog.Count, (Test-DnsV6Refused 'test-guid-1' '2001:db8::9')) @($true, 5, $false)
+$c5 = Ensure-Dns $dnsState
+Assert-Equal 'dns: settled after accepted IPv6' @($c5, $script:SetLog.Count) @($false, 5)
+
 # Whole guard cycle, with everything that changes the PC replaced by stubs.
 function Ensure-Files { }
 function Ensure-Tasks($State) { }
@@ -379,6 +429,17 @@ Assert-Equal 'word: DuckDuckGo and Mullvad browsers checked' @((Get-WordHit 'duc
 $ds = New-State 48 $null
 $r = Invoke-TestInbox $ds @{ ExtendToUtc = '2030-01-01T00:00:00Z' } { $null }
 Assert-Equal 'inbox: no hidden end date added to a time-delay lock' (Format-Utc $ds.UnlockUtc) (Format-Utc (New-Utc 2027 1 1))
+
+# ---------------------------------------------------------------- only administrators may leave requests
+$script:TrustRequests = $false
+$u = New-State 48
+[void](Invoke-TestInbox $u @{ StartDelay = $true } { $t0 })
+Assert-Equal 'owner: request from a non-administrator is ignored' $u.PendingStartUtc $null
+Assert-Equal 'owner: ignored request is still deleted' @((Get-ChildItem -LiteralPath $script:InboxDir -Filter 'request-*.json')).Count 0
+$script:TrustRequests = $true
+[void](Invoke-TestInbox $u @{ StartDelay = $true } { $t0 })
+Assert-Equal 'owner: administrator request is applied' (Format-Utc $u.PendingStartUtc) (Format-Utc $t0)
+Assert-Equal 'heartbeat is written to beat\, not the inbox' (Split-Path -Parent (Get-HelperBeatPath 'S-1-5-21-1')) $script:BeatDir
 
 # ---------------------------------------------------------------- result
 try { Remove-Item -LiteralPath $script:TestDir -Recurse -Force } catch { }

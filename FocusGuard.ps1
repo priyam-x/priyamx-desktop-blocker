@@ -47,6 +47,7 @@ $script:ProgData   = $(if ($env:ProgramData) { $env:ProgramData } else { 'C:\Pro
 $script:AppDir     = Join-Path $script:ProgFiles 'FocusGuard'
 $script:DataDir    = Join-Path $script:ProgData 'FocusGuard'
 $script:InboxDir   = Join-Path $script:DataDir 'inbox'
+$script:BeatDir    = Join-Path $script:DataDir 'beat'   # helper heartbeats (users may write here)
 $script:AppScript  = Join-Path $script:AppDir 'FocusGuard.ps1'
 $script:DataScript = Join-Path $script:DataDir 'FocusGuard.ps1'
 $script:AppBat     = Join-Path $script:AppDir 'FocusGuard.bat'
@@ -696,8 +697,8 @@ function Stop-Helpers {
     } catch { }
 }
 
-# Helper heartbeat: the helper touches inbox\helper-<SID>.txt every few seconds.
-function Get-HelperBeatPath([string]$Sid) { return (Join-Path $script:InboxDir ('helper-' + $Sid + '.txt')) }
+# Helper heartbeat: the helper touches beat\helper-<SID>.txt every few seconds.
+function Get-HelperBeatPath([string]$Sid) { return (Join-Path $script:BeatDir ('helper-' + $Sid + '.txt')) }
 
 function Get-HelperBeat([string]$Sid) {
     try {
@@ -942,6 +943,16 @@ function Clear-ExpiredRequest($State, [DateTime]$NowUtc) {
     return $true
 }
 
+# Who may leave a request: the inbox is writable by signed-in users (their heartbeat lives in
+# beat\ now, but a stale ACL must not reopen the hole), so a request counts only if an
+# administrator or SYSTEM owns the file. Anything else is ignored. Any error means ignored.
+function Test-RequestWriterTrusted([string]$Path) {
+    try {
+        $owner = [IO.File]::GetAccessControl($Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        return (@('S-1-5-32-544', 'S-1-5-18') -contains $owner)
+    } catch { return $false }
+}
+
 # Requests from the control panel. Only ever make the lock longer or stricter;
 # the one exception is starting or cancelling a turn-off wait (time-delay lock).
 # $NetTime gives internet time (a parameter so the tests can fake it).
@@ -949,9 +960,11 @@ function Invoke-Inbox($State, [scriptblock]$NetTime = { Get-NetworkUtc }) {
     $res = [pscustomobject]@{ Uninstall = $false; Messages = (New-Object 'System.Collections.Generic.List[string]') }
     $files = @(Get-ChildItem -LiteralPath $script:InboxDir -Filter 'request-*.json' -ErrorAction SilentlyContinue)
     foreach ($f in $files) {
+        $trusted = Test-RequestWriterTrusted $f.FullName
         $r = $null
-        try { $r = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { }
+        if ($trusted) { try { $r = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { } }
         try { Remove-Item -LiteralPath $f.FullName -Force } catch { }
+        if (-not $trusted) { Write-Log "ignored a request not written by an administrator: $($f.Name)"; continue }
         if (-not $r) { continue }
 
         $ext = ConvertTo-Utc $r.ExtendToUtc
@@ -1059,7 +1072,7 @@ function Get-NetworkUtc {
 
 # ---------------------------------------------------------------- files and lock-down
 function Ensure-Files {
-    foreach ($dir in @($script:AppDir, $script:DataDir, $script:InboxDir)) {
+    foreach ($dir in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir)) {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     }
     $self = $PSCommandPath
@@ -1134,8 +1147,10 @@ function Invoke-Lockdown {
     if ($tampered -and $last) { Write-Log 'FocusGuard files or the hosts file were not locked (ownership changed or folder re-created) - locking them again' }
     Lock-Folder $script:AppDir
     Lock-Folder $script:DataDir
-    # the panel drops its requests here, so signed-in users may write to this one folder
-    [void](Invoke-Native $script:Icacls @($script:InboxDir, '/grant', '*S-1-5-11:(OI)(CI)M', '/C', '/Q'))
+    # The panel (an administrator) drops its requests in the inbox, so only administrators may write there.
+    [void](Invoke-Native $script:Icacls @($script:InboxDir, '/grant', '*S-1-5-32-544:(OI)(CI)M', '/C', '/Q'))
+    # Signed-in users may write only their heartbeat, in its own folder.
+    [void](Invoke-Native $script:Icacls @($script:BeatDir, '/grant', '*S-1-5-11:(OI)(CI)M', '/C', '/Q'))
     Lock-HostsFile
     Invoke-Step 'registry lock' { Lock-RegKey }
     Set-RegValue 'LockdownUtc' (Format-Utc (Get-UtcNow))
@@ -1296,31 +1311,63 @@ function Get-WantedDns([string]$Level) {
     return ,$primary
 }
 
+# IPv6 DNS that Windows refused to change, one line per case: "<adapter GUID>|<its real IPv6 DNS>".
+# Kept in a file, because every guard run is a new process. A line stops mattering by itself when
+# the adapter's IPv6 DNS changes (for example, after the ISP changes it), so that gets tried again.
+function Get-DnsV6RefusedPath { Join-Path $script:DataDir 'dns-v6-refused.txt' }
+
+function Test-DnsV6Refused([string]$Guid, [string]$RealV6Key) {
+    try {
+        $f = Get-DnsV6RefusedPath
+        if (-not (Test-Path -LiteralPath $f)) { return $false }
+        return (@([IO.File]::ReadAllLines($f)) -contains ($Guid + '|' + $RealV6Key))
+    } catch { return $false }
+}
+
+function Add-DnsV6Refused([string]$Guid, [string]$RealV6Key) {
+    if (Test-DnsV6Refused $Guid $RealV6Key) { return }
+    try { [IO.File]::AppendAllText((Get-DnsV6RefusedPath), ($Guid + '|' + $RealV6Key) + "`r`n", [Text.Encoding]::ASCII) } catch { }
+}
+
 function Ensure-Dns($State) {
     $want = [string[]](Get-WantedDns $State.Level)
     $want4 = @($want | Where-Object { $_ -notlike '*:*' } | ForEach-Object { ConvertTo-NormalIp $_ })
     $want6 = @($want | Where-Object { $_ -like '*:*' } | ForEach-Object { ConvertTo-NormalIp $_ })
     $changed = $false
     foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
-        $ok = $true
+        $cur4 = @(); $cur6 = @()
         foreach ($e in @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue)) {
-            $cur = @($e.ServerAddresses | ForEach-Object { ConvertTo-NormalIp $_ })
-            if ([int]$e.AddressFamily -eq 23) {
-                # IPv6: ours, or no real IPv6 DNS at all (empty, or Windows' fec0:0:0:ffff:: placeholders),
-                # so it doesn't re-apply every run on adapters where IPv6 DNS can't be set.
-                $real = @($cur | Where-Object { $_ -notlike 'fec0:0:0:ffff::*' })
-                if ($real.Count -gt 0 -and (($cur -join ',') -ne ($want6 -join ','))) { $ok = $false }
-            } elseif (($cur -join ',') -ne ($want4 -join ',')) { $ok = $false }
+            $addrs = @($e.ServerAddresses | ForEach-Object { ConvertTo-NormalIp $_ })
+            if ([int]$e.AddressFamily -eq 23) { $cur6 += $addrs } else { $cur4 += $addrs }
         }
-        if (-not $ok) {
+        # Windows' fec0:0:0:ffff:: entries are placeholders, not real IPv6 DNS servers.
+        $real6 = @($cur6 | Where-Object { $_ -notlike 'fec0:0:0:ffff::*' })
+        $real6Key = $real6 -join ','
+        $refused = Test-DnsV6Refused $a.InterfaceGuid $real6Key
+        $v4Ok = (($cur4 -join ',') -eq ($want4 -join ','))
+        # IPv6 is fine if there is no real IPv6 DNS, it already matches, or Windows already refused
+        # to change this exact IPv6 list. Without the last test the guard re-applies DNS and flushes
+        # the cache every minute on such an adapter.
+        $v6Ok = ($real6.Count -eq 0) -or ($real6Key -eq ($want6 -join ',')) -or $refused
+        if ($v4Ok -and $v6Ok) { continue }
+
+        if ($refused) {
+            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $want4 -ErrorAction Stop
+        } else {
             try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $want -ErrorAction Stop }
             catch {
-                Write-Log "IPv6 DNS could not be set on adapter '$($a.Name)', using IPv4 only: $($_.Exception.Message)"
+                $err = $_.Exception.Message
                 Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $want4 -ErrorAction Stop
+                if ($real6.Count -gt 0) {
+                    Add-DnsV6Refused $a.InterfaceGuid $real6Key
+                    Write-Log "IPv6 DNS could not be set on adapter '$($a.Name)'. It stays at $real6Key, so IPv6 lookups there are NOT filtered. Error: $err"
+                } else {
+                    Write-Log "IPv6 DNS could not be set on adapter '$($a.Name)', using IPv4 only: $err"
+                }
             }
-            Write-Log "DNS filter applied to adapter '$($a.Name)' ($($want4 -join ', '))"
-            $changed = $true
         }
+        Write-Log "DNS filter applied to adapter '$($a.Name)' ($($want4 -join ', '))"
+        $changed = $true
     }
     return $changed
 }
@@ -1677,7 +1724,7 @@ function Install-FocusGuard([DateTime]$UnlockUtc, [string]$Level, [string[]]$Sit
                             [string[]]$Apps = @(), [string[]]$Words = @(), [string]$UserSid = '') {
     if ($DelayHours -lt 0) { $DelayHours = 0 }
     if ($DelayHours -gt $script:MaxDelayHours) { $DelayHours = $script:MaxDelayHours }
-    foreach ($d in @($script:AppDir, $script:DataDir, $script:InboxDir)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    foreach ($d in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
     foreach ($dst in @($script:AppScript, $script:DataScript)) {
         if ($dst -ine $PSCommandPath) { Copy-Item -LiteralPath $PSCommandPath -Destination $dst -Force }
     }
