@@ -79,7 +79,7 @@ Read-only checks (parsing, reading code) are fine on the real PC.
   SHA256 matches `ScriptHash` in the registry.
 - Lock-down (SYSTEM only, hourly, or straight away if the owner of the app folders or
   hosts file isn't SYSTEM): folders get owner SYSTEM, SYSTEM full control,
-  Admins/Users read+execute. `inbox\` gives Authenticated Users modify. The hosts file
+  Admins/Users read+execute. `inbox\` gives Administrators modify (requests are accepted only if an administrator or SYSTEM owns the file). `beat\` gives Authenticated Users modify (helper heartbeats only). The hosts file
   is SYSTEM full, others RX. The registry key `HKLM\SOFTWARE\FocusGuard` gets owner
   SYSTEM, Admins/Users ReadKey.
 
@@ -141,7 +141,7 @@ requests are ignored.
   SDDL, SID without SDDL, neither) and logs each failure. The guard re-registers it if
   it's missing.
 - Mutex `Local\FocusGuardHelper`, tray icon "FocusGuard is on", 500 ms timer.
-- Heartbeat: the helper touches `inbox\helper-<SID>.txt` every 5 s. Each guard run ends
+- Heartbeat: the helper touches `beat\helper-<SID>.txt` every 5 s. Each guard run ends
   helpers with no heartbeat for 90 s (`Stop-StaleHelpers`: suspended or hung), and a new
   helper ignores the mutex when the heartbeat is stale. The report shows running / not
   answering / not running from the heartbeat.
@@ -205,6 +205,11 @@ guard tasks are still deleted last.
 - IPv6 DNS: an empty list or Windows' `fec0:0:0:ffff::` placeholders count as OK, so
   DNS isn't re-applied (and the DNS cache flushed) every minute on adapters where IPv6
   DNS can't be set. Falling back to IPv4-only is now logged.
+- IPv6 refused (fix): when Windows refuses IPv6 DNS on an adapter, the guard falls back to
+  IPv4 and records "adapter GUID|IPv6 list" in `DataDir\dns-v6-refused.txt`, so it stops
+  retrying every minute. The record expires when that adapter's IPv6 DNS changes. IPv6
+  lookups on such an adapter are NOT filtered (logged); fixing that needs a decision (for
+  example disabling IPv6 on the adapter), so it is not done here.
 - Live StevenBlack porn-only URL checked: reachable, ~76.8k entries.
 - Remember: **once a lock starts, a fixed script can't be installed until it ends**
   (`ScriptHash` is locked). That's why the Sandbox tests matter before the real PC.
