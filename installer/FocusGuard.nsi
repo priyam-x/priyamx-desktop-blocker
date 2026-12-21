@@ -9,14 +9,26 @@
 !ifndef OUTDIR
   !define OUTDIR "."
 !endif
+; SRC: folder with the files to install. build.sh makes a copy for the test build.
+!ifndef SRC
+  !define SRC ".."
+!endif
+; TESTBUILD: defined only for the test build (adds the test-only switch and a TEST name).
+!ifdef TESTBUILD
+  !define TAG "-TEST"
+  !define TAGTEXT " (TEST BUILD)"
+!else
+  !define TAG ""
+  !define TAGTEXT ""
+!endif
 
 !define APPNAME "FocusGuard"
 !define PUBLISHER "Priyamx"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FocusGuard"
 
 Unicode true
-Name "${APPNAME} ${VERSION}"
-OutFile "${OUTDIR}\FocusGuard-Setup-${VERSION}.exe"
+Name "${APPNAME} ${VERSION}${TAGTEXT}"
+OutFile "${OUTDIR}\FocusGuard-Setup-${VERSION}${TAG}.exe"
 ; Per-user install: no admin rights needed for the installer itself.
 ; The control panel asks for admin rights when it is opened (FocusGuard.bat does that).
 RequestExecutionLevel user
@@ -56,10 +68,10 @@ FunctionEnd
 
 Section "FocusGuard" SecMain
   SetOutPath "$INSTDIR"
-  File "..\FocusGuard.ps1"
-  File "..\FocusGuard.bat"
-  File "..\blocklist.txt"
-  File "..\README.txt"
+  File "${SRC}\FocusGuard.ps1"
+  File "${SRC}\FocusGuard.bat"
+  File "${SRC}\blocklist.txt"
+  File "${SRC}\README.txt"
 
   WriteUninstaller "$INSTDIR\Uninstall-FocusGuard-Setup.exe"
 
@@ -68,7 +80,7 @@ Section "FocusGuard" SecMain
   CreateShortCut "$SMPROGRAMS\${APPNAME}\README.lnk" "$INSTDIR\README.txt"
   CreateShortCut "$SMPROGRAMS\${APPNAME}\Uninstall setup files.lnk" "$INSTDIR\Uninstall-FocusGuard-Setup.exe"
 
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APPNAME} ${VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APPNAME} ${VERSION}${TAGTEXT}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"

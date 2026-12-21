@@ -300,3 +300,9 @@ browsers. Programs run as administrator are closed within a minute, not a second
 A signed .exe or a real Windows service, blocking Opera's VPN and Edge Secure Network,
 the same protection on his Android phone. (A phone app for his realme P4x was sketched,
 option B "Easy setup", but he paused it to do the PC first.)
+
+## Test build switch (added 21 Dec 2026)
+
+- `installer\build.sh test OUTDIR` builds an installer where `$script:TestBuild` is `$true`. The panel then has a **TEST: blocking ON/OFF** button. Off means no hosts block, DNS or browser policy is applied, and the apps and words are not closed. Files, tasks and lock settings stay in place.
+- `installer\build.sh release OUTDIR` keeps `$script:TestBuild = $false`. The switch does nothing there, and the button does not exist.
+- The switch is for testing only. Never ship the test build. It is visibly marked "TEST BUILD" in the window title and file name.

@@ -30,6 +30,7 @@ $script:ConfigPath = Join-Path $script:TestDir 'config.json'
 $script:StatusPath = Join-Path $script:InboxDir 'status.json'
 $script:LogPath    = Join-Path $script:TestDir 'log.txt'
 $script:BeatDir    = Join-Path $script:TestDir 'beat'
+$script:TestOffFlagPath = Join-Path $script:TestDir 'test-blocking-off.flag'
 function Open-HKLM { throw 'tests: no registry' }
 function Get-TaskService { throw 'tests: no Task Scheduler' }
 # Request owners are checked with Windows file security, which doesn't exist here: trust them by
@@ -440,6 +441,26 @@ $script:TrustRequests = $true
 [void](Invoke-TestInbox $u @{ StartDelay = $true } { $t0 })
 Assert-Equal 'owner: administrator request is applied' (Format-Utc $u.PendingStartUtc) (Format-Utc $t0)
 Assert-Equal 'heartbeat is written to beat\, not the inbox' (Split-Path -Parent (Get-HelperBeatPath 'S-1-5-21-1')) $script:BeatDir
+
+# ---------------------------------------------------------------- TEST BUILD switch (ignored in the release build)
+$script:TestBuild = $false
+Set-TestBlocking $true
+Assert-Equal 'test switch: release build never turns blocking off' @((Test-BlockingOff), (Test-Path -LiteralPath $script:TestOffFlagPath)) @($false, $false)
+$script:TestBuild = $true
+Set-TestBlocking $true
+Assert-Equal 'test switch: test build turns blocking off' (Test-BlockingOff) $true
+Set-TestBlocking $false
+Assert-Equal 'test switch: test build turns blocking back on' (Test-BlockingOff) $false
+$script:TestBuild = $false
+$tu = New-State 48
+$script:TrustRequests = $true
+[void](Invoke-TestInbox $tu @{ TestBlocking = 'off' } { $null })
+Assert-Equal 'test switch: release build ignores the request' (Test-Path -LiteralPath $script:TestOffFlagPath) $false
+$script:TestBuild = $true
+[void](Invoke-TestInbox $tu @{ TestBlocking = 'off' } { $null })
+Assert-Equal 'test switch: test build applies the admin request' (Test-BlockingOff) $true
+Set-TestBlocking $false
+$script:TestBuild = $false
 
 # ---------------------------------------------------------------- result
 try { Remove-Item -LiteralPath $script:TestDir -Recurse -Force } catch { }

@@ -48,6 +48,10 @@ $script:AppDir     = Join-Path $script:ProgFiles 'FocusGuard'
 $script:DataDir    = Join-Path $script:ProgData 'FocusGuard'
 $script:InboxDir   = Join-Path $script:DataDir 'inbox'
 $script:BeatDir    = Join-Path $script:DataDir 'beat'   # helper heartbeats (users may write here)
+# TEST BUILD ONLY. installer\build.sh sets this line to $true for the test installer. In the release
+# build it stays $false, and then the test switch below does nothing at all.
+$script:TestBuild  = $false
+$script:TestOffFlagPath = Join-Path $script:DataDir 'test-blocking-off.flag'
 $script:AppScript  = Join-Path $script:AppDir 'FocusGuard.ps1'
 $script:DataScript = Join-Path $script:DataDir 'FocusGuard.ps1'
 $script:AppBat     = Join-Path $script:AppDir 'FocusGuard.bat'
@@ -1037,6 +1041,13 @@ function Invoke-Inbox($State, [scriptblock]$NetTime = { Get-NetworkUtc }) {
                 } else { $res.Messages.Add('A turn-off wait is already running.') }
             }
         }
+        # TEST BUILD ONLY (ignored in the release build): switch all blocking off or on.
+        if ($r.TestBlocking -eq 'off' -or $r.TestBlocking -eq 'on') {
+            if ($script:TestBuild) {
+                Set-TestBlocking ($r.TestBlocking -eq 'off')
+                $res.Messages.Add('TEST BUILD: blocking is now ' + $(if ($r.TestBlocking -eq 'off') { 'OFF' } else { 'ON' }) + '.')
+            }
+        }
         if ($r.Uninstall -eq $true) { $res.Uninstall = $true }
     }
     return $res
@@ -1439,6 +1450,42 @@ function New-DesktopShortcut {
     } catch { }
 }
 
+# Puts DNS back to automatic on the adapters that carry one of our servers.
+function Reset-OurDns {
+    $ours = @($script:DnsStandard + $script:DnsStrict + $script:DnsFallback | ForEach-Object { ConvertTo-NormalIp $_ })
+    foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {
+        $cur = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | ForEach-Object { ConvertTo-NormalIp $_ })
+        if (@($cur | Where-Object { $ours -contains $_ }).Count -gt 0) {
+            try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop } catch { }
+        }
+    }
+    Clear-DnsClientCache
+}
+
+# TEST BUILD ONLY: true while the test switch is set to "off". Always false in the release build.
+function Test-BlockingOff {
+    return ($script:TestBuild -and (Test-Path -LiteralPath $script:TestOffFlagPath))
+}
+
+# TEST BUILD ONLY: sets or clears the test switch. Does nothing in the release build.
+function Set-TestBlocking([bool]$Off) {
+    if (-not $script:TestBuild) { return }
+    if ($Off) { [IO.File]::WriteAllText($script:TestOffFlagPath, 'off', [Text.Encoding]::ASCII) }
+    elseif (Test-Path -LiteralPath $script:TestOffFlagPath) { Remove-Item -LiteralPath $script:TestOffFlagPath -Force }
+}
+
+# TEST BUILD ONLY: takes the hosts block, DNS and browser policies back off, as long as the test switch is off.
+# The files, tasks and lock settings stay in place, so the switch can be turned back on.
+function Clear-Blocking {
+    $cur = [IO.File]::ReadAllText($script:HostsPath)
+    if ($cur -match [regex]::Escape($script:MarkStart)) {
+        Write-HostsFile ((Remove-HostsSection $cur) + "`r`n")
+        Write-Log 'test build: hosts block removed (test switch off)'
+    }
+    Reset-OurDns
+    Remove-Policies
+}
+
 # ---------------------------------------------------------------- guard cycle
 function Enter-Lock([int]$WaitMs) {
     try {
@@ -1462,14 +1509,7 @@ function Invoke-Uninstall {
         Write-HostsFile ((Remove-HostsSection $cur) + "`r`n")
     } catch { }
     try {
-        $ours = @($script:DnsStandard + $script:DnsStrict + $script:DnsFallback | ForEach-Object { ConvertTo-NormalIp $_ })
-        foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {
-            $cur = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | ForEach-Object { ConvertTo-NormalIp $_ })
-            if (@($cur | Where-Object { $ours -contains $_ }).Count -gt 0) {
-                try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop } catch { }
-            }
-        }
-        Clear-DnsClientCache
+        Reset-OurDns
     } catch { }
     Remove-Policies
     try { Remove-Item -LiteralPath (Get-ShortcutPath) -Force -ErrorAction SilentlyContinue } catch { }
@@ -1524,10 +1564,15 @@ function Invoke-EnforceCycle([scriptblock]$NetTime = { Get-NetworkUtc }) {
     Invoke-Step 'files'      { Ensure-Files }
     Invoke-Step 'tasks'      { Ensure-Tasks $st }
     Invoke-Step 'block list' { Update-Blocklist }
-    Invoke-Step 'hosts file' { if (Ensure-Hosts $st) { $script:NeedFlush = $true } }
-    Invoke-Step 'DNS filter' { if (Ensure-Dns $st) { $script:NeedFlush = $true } }
-    Invoke-Step 'browsers'   { Ensure-Policies }
-    Invoke-Step 'apps'       { Stop-BlockedApps $st }
+    if (Test-BlockingOff) {
+        # TEST BUILD ONLY: the test switch is off, so no blocking layer is applied.
+        Invoke-Step 'test off'   { Clear-Blocking }
+    } else {
+        Invoke-Step 'hosts file' { if (Ensure-Hosts $st) { $script:NeedFlush = $true } }
+        Invoke-Step 'DNS filter' { if (Ensure-Dns $st) { $script:NeedFlush = $true } }
+        Invoke-Step 'browsers'   { Ensure-Policies }
+        Invoke-Step 'apps'       { Stop-BlockedApps $st }
+    }
     Invoke-Step 'helper'     { Stop-StaleHelpers $st }
     if ($script:NeedFlush) { Invoke-Step 'DNS cache' { Clear-DnsClientCache } }
     Invoke-Step 'lock-down'  { Invoke-Lockdown }
@@ -2020,6 +2065,7 @@ function Update-Panel([switch]$Quiet) {
         $ui.TabWords.Text = 'Words (' + @($st.BlockedWords).Count + ')'
         if ($st.Level -eq 'Strict') { $ui.Strict.Checked = $true; $ui.Std.Enabled = $false } else { $ui.Std.Enabled = $true }
         $ui.Uninstall.Enabled = $true
+        if ($script:TestBuild -and $ui.TestToggle) { $ui.TestToggle.Text = $(if (Test-BlockingOff) { 'TEST: blocking OFF - turn on' } else { 'TEST: blocking ON - turn off' }) }
         # Guard tasks missing (deleted?) - put them back right away.
         if (-not $Quiet -and $script:GuardTasksOk -lt 2) { try { [void](Start-Enforcer) } catch { } }
     }
@@ -2204,6 +2250,20 @@ function Invoke-UninstallClick {
     Update-Panel
 }
 
+# TEST BUILD ONLY: switch all blocking off, or back on. The guard applies it within a minute.
+function Invoke-TestToggleClick {
+    $ui = $script:ui
+    $off = -not (Test-BlockingOff)
+    $t0 = Get-UtcNow
+    Set-Busy $true 'TEST BUILD: switching blocking...'
+    try { Send-Request @{ TestBlocking = $(if ($off) { 'off' } else { 'on' }) }; [void](Start-Enforcer); $done = Wait-Applied $t0 90 } catch { $done = $false }
+    Set-Busy $false
+    $script:PanelInstalled = $null
+    Update-Panel
+    if ($done) { [void](Show-Msg ('TEST BUILD: blocking is now ' + $(if ($off) { 'OFF' } else { 'ON' }) + '.') 'Information') }
+    else { [void](Show-Msg 'Sent. It will be applied within a minute.' 'Information') }
+}
+
 # "Add app..." - pick a program; only its file name is kept.
 function Invoke-AddAppClick {
     $ui = $script:ui
@@ -2250,7 +2310,7 @@ function Show-Panel {
     $dim = [System.Drawing.Color]::DimGray
 
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = 'FocusGuard'
+    $form.Text = $(if ($script:TestBuild) { 'FocusGuard (TEST BUILD)' } else { 'FocusGuard' })
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
@@ -2316,6 +2376,8 @@ function Show-Panel {
     $ui.Refresh = New-Ctl 'Button' $form 20 480 90 30 'Refresh'
     $ui.Uninstall = New-Ctl 'Button' $form 118 480 150 30 'Uninstall'
     $ui.Close = New-Ctl 'Button' $form 440 480 100 30 'Close'
+    # TEST BUILD ONLY: this button does not exist in the release build.
+    if ($script:TestBuild) { $ui.TestToggle = New-Ctl 'Button' $form 276 480 150 30 'TEST: blocking ON' }
 
     $ui.Days.Add_ValueChanged({ Update-UntilLabel })
     $ui.ByDate.Add_CheckedChanged({ Update-LockTypeControls })
@@ -2324,6 +2386,7 @@ function Show-Panel {
     $ui.Apply.Add_Click({ try { Invoke-ApplyClick } catch { Set-Busy $false; [void](Show-Msg "Something went wrong: $($_.Exception.Message)" 'Error') } })
     $ui.Uninstall.Add_Click({ try { Invoke-UninstallClick } catch { Set-Busy $false; [void](Show-Msg "Something went wrong: $($_.Exception.Message)" 'Error') } })
     $ui.Refresh.Add_Click({ Update-Panel })
+    if ($script:TestBuild) { $ui.TestToggle.Add_Click({ try { Invoke-TestToggleClick } catch { Set-Busy $false; [void](Show-Msg "Something went wrong: $($_.Exception.Message)" 'Error') } }) }
     $ui.Close.Add_Click({ $script:ui.Form.Close() })
 
     $timer = New-Object System.Windows.Forms.Timer
