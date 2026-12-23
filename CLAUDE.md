@@ -306,3 +306,11 @@ option B "Easy setup", but he paused it to do the PC first.)
 - `installer\build.sh test OUTDIR` builds an installer where `$script:TestBuild` is `$true`. The panel then has a **TEST: blocking ON/OFF** button. Off means no hosts block, DNS or browser policy is applied, and the apps and words are not closed. Files, tasks and lock settings stay in place.
 - `installer\build.sh release OUTDIR` keeps `$script:TestBuild = $false`. The switch does nothing there, and the button does not exist.
 - The switch is for testing only. Never ship the test build. It is visibly marked "TEST BUILD" in the window title and file name.
+
+## Scheduled blocking (added 23 Dec 2026)
+
+- A schedule is one or more windows `HH:MM-HH:MM` in PC local time (may cross midnight), with a list of sites. Default sites: youtube.com, youtu.be, youtube-nocookie.com.
+- While a window is open, the schedule's sites are added to the hosts block (`Get-HostsState` feeds `Ensure-Hosts`). Browsers pick it up on the next DNS lookup.
+- Panel: the **Schedule** tab. Admin requests: `AddSchedules` (max 10 windows) and `AddScheduleSites`. Windows and sites can only be added until the lock ends, like every other list.
+- Known limit: schedule times use the PC clock, not internet time. A user who can change the PC clock can move a window. Standard accounts normally cannot.
+- The phone app (FocusGuardPhone) is a separate project. Its schedule is not part of this repo.

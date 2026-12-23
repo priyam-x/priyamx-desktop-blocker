@@ -784,6 +784,8 @@ function Merge-States([object[]]$Copies) {
     $apps  = New-Object 'System.Collections.Generic.List[string]'
     $words = New-Object 'System.Collections.Generic.List[string]'
     $users = New-Object 'System.Collections.Generic.List[string]'
+    $schedules = New-Object 'System.Collections.Generic.List[string]'
+    $schedSites = New-Object 'System.Collections.Generic.List[string]'
     foreach ($x in @($Copies)) {
         if ($null -eq $x -or -not $x.Unlock) { continue }
         if ($null -eq $unlock -or $x.Unlock -gt $unlock) { $unlock = $x.Unlock }
@@ -795,6 +797,8 @@ function Merge-States([object[]]$Copies) {
         Add-UniqueText $apps $x.Apps
         Add-UniqueText $words $x.Words
         Add-UniqueText $users $x.Users -Upper
+        Add-UniqueText $schedules $x.Schedules
+        Add-UniqueText $schedSites $x.ScheduleSites
         if ($x.Installed -and ($null -eq $inst -or $x.Installed -lt $inst)) { $inst = $x.Installed }
         if ($x.PendingKnown -eq $true) {
             if ($null -eq $x.Pending) { $pendingNone = $true }
@@ -808,6 +812,7 @@ function Merge-States([object[]]$Copies) {
         UnlockUtc = $unlock; Level = $level; ExtraSites = [string[]]$sites.ToArray(); InstalledUtc = $inst
         DelayHours = $delay; PendingStartUtc = $pending
         BlockedApps = [string[]]$apps.ToArray(); BlockedWords = [string[]]$words.ToArray(); ProtectedUsers = [string[]]$users.ToArray()
+        Schedules = [string[]]$schedules.ToArray(); ScheduleSites = [string[]]$schedSites.ToArray()
     }
 }
 
@@ -818,6 +823,7 @@ function Read-State {
             $j = [IO.File]::ReadAllText($script:ConfigPath) | ConvertFrom-Json
             $c.Add([pscustomobject]@{ Unlock = ConvertTo-Utc $j.UnlockUtc; Level = [string]$j.Level; Sites = $j.ExtraSites
                                       Apps = $j.BlockedApps; Words = $j.BlockedWords; Users = $j.ProtectedUsers
+                                      Schedules = $j.Schedules; ScheduleSites = $j.ScheduleSites
                                       Installed = ConvertTo-Utc $j.InstalledUtc; Delay = $j.DelayHours
                                       PendingKnown = $true; Pending = ConvertTo-Utc $j.PendingStartUtc })
         }
@@ -827,6 +833,7 @@ function Read-State {
         if ($k) {
             $c.Add([pscustomobject]@{ Unlock = ConvertTo-Utc $k.GetValue('UnlockUtc'); Level = [string]$k.GetValue('Level'); Sites = $k.GetValue('ExtraSites')
                                       Apps = $k.GetValue('BlockedApps'); Words = $k.GetValue('BlockedWords'); Users = $k.GetValue('ProtectedUsers')
+                                      Schedules = $k.GetValue('Schedules'); ScheduleSites = $k.GetValue('ScheduleSites')
                                       Installed = ConvertTo-Utc $k.GetValue('InstalledUtc'); Delay = $k.GetValue('DelayHours')
                                       PendingKnown = $true; Pending = ConvertTo-Utc $k.GetValue('PendingStartUtc') })
             $k.Close()
@@ -849,6 +856,8 @@ function Save-State($State) {
     $apps  = [string[]]@($State.BlockedApps | Where-Object { $_ })
     $words = [string[]]@($State.BlockedWords | Where-Object { $_ })
     $users = [string[]]@($State.ProtectedUsers | Where-Object { $_ })
+    $schedules = [string[]]@($State.Schedules | Where-Object { $_ })
+    $schedSites = [string[]]@($State.ScheduleSites | Where-Object { $_ })
     $obj = [ordered]@{
         UnlockUtc       = Format-Utc $State.UnlockUtc
         Level           = [string]$State.Level
@@ -859,6 +868,8 @@ function Save-State($State) {
         BlockedApps     = $apps
         BlockedWords    = $words
         ProtectedUsers  = $users
+        Schedules       = $schedules
+        ScheduleSites   = $schedSites
         Version         = $script:Version
     }
     $json = $obj | ConvertTo-Json
@@ -877,6 +888,8 @@ function Save-State($State) {
         $k.SetValue('BlockedApps', $apps, [Microsoft.Win32.RegistryValueKind]::MultiString)
         $k.SetValue('BlockedWords', $words, [Microsoft.Win32.RegistryValueKind]::MultiString)
         $k.SetValue('ProtectedUsers', $users, [Microsoft.Win32.RegistryValueKind]::MultiString)
+        $k.SetValue('Schedules', $schedules, [Microsoft.Win32.RegistryValueKind]::MultiString)
+        $k.SetValue('ScheduleSites', $schedSites, [Microsoft.Win32.RegistryValueKind]::MultiString)
         if ($obj.InstalledUtc) { $k.SetValue('InstalledUtc', $obj.InstalledUtc, [Microsoft.Win32.RegistryValueKind]::String) }
         $k.Close()
     } catch { Write-Log "registry state write failed: $($_.Exception.Message)" }
@@ -1014,6 +1027,30 @@ function Invoke-Inbox($State, [scriptblock]$NetTime = { Get-NetworkUtc }) {
         if ($added.Count -gt 0) {
             $State.BlockedWords = [string[]](@($current) + $added.ToArray())
             $res.Messages.Add('Now also blocking these words: ' + ($added.ToArray() -join ', ') + '.')
+        }
+
+        # Scheduled blocking: windows and schedule sites can only be added (capped).
+        $current = @($State.Schedules)
+        $added = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($s in @($r.AddSchedules | Where-Object { $_ })) {
+            $n = ConvertTo-ScheduleWindow ([string]$s)
+            if ($n -and ($current -notcontains $n) -and -not $added.Contains($n)) { $added.Add($n) }
+        }
+        $room = [Math]::Max(0, $script:MaxSchedules - $current.Count)
+        $take = @($added.ToArray() | Select-Object -First $room)
+        if ($take.Count -gt 0) {
+            $State.Schedules = [string[]](@($current) + $take)
+            $res.Messages.Add('Schedule added: ' + ($take -join ', ') + '.')
+        }
+        $current = @($State.ScheduleSites)
+        $added = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($s in @($r.AddScheduleSites | Where-Object { $_ })) {
+            $n = ConvertTo-SiteName ([string]$s)
+            if ($n -and ($current -notcontains $n) -and -not $added.Contains($n)) { $added.Add($n) }
+        }
+        if ($added.Count -gt 0) {
+            $State.ScheduleSites = [string[]](@($current) + $added.ToArray())
+            $res.Messages.Add('Scheduled sites now: ' + ($added.ToArray() -join ', ') + '.')
         }
 
         # Time-delay lock only (a date lock never turns into a delay lock).
@@ -1165,6 +1202,84 @@ function Invoke-Lockdown {
     Lock-HostsFile
     Invoke-Step 'registry lock' { Lock-RegKey }
     Set-RegValue 'LockdownUtc' (Format-Utc (Get-UtcNow))
+}
+
+# ---------------------------------------------------------------- scheduled blocking
+# A schedule window is "HH:MM-HH:MM" in PC local time, e.g. 17:00-19:00. A window may cross
+# midnight (22:00-02:00). During a window the schedule's sites are blocked in the hosts file.
+# Windows and sites can only be added, never removed, until the lock ends.
+$script:MaxSchedules = 10
+$script:DefaultScheduleSites = @('youtube.com', 'youtu.be', 'youtube-nocookie.com')
+
+function ConvertTo-ScheduleWindow([string]$Text) {
+    if (-not $Text) { return $null }
+    $t = ($Text.Trim() -replace '\s', '')
+    if ($t -cnotmatch '^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$') { return $null }
+    $start = [int]$Matches[1] * 60 + [int]$Matches[2]
+    $end = [int]$Matches[3] * 60 + [int]$Matches[4]
+    if ($start -eq $end) { return $null }
+    return $t
+}
+
+# Start and end of a window, in minutes after midnight.
+function Get-ScheduleMinutes([string]$Window) {
+    $w = ConvertTo-ScheduleWindow $Window
+    if (-not $w) { return $null }
+    $p = $w.Split('-')
+    $a = $p[0].Split(':')
+    $b = $p[1].Split(':')
+    return [pscustomobject]@{ Start = ([int]$a[0] * 60 + [int]$a[1]); End = ([int]$b[0] * 60 + [int]$b[1]) }
+}
+
+# The sites to block right now: the schedule's sites if any window contains this local time.
+function Get-ActiveScheduleSites($State, [DateTime]$LocalNow) {
+    $windows = @($State.Schedules | Where-Object { $_ })
+    if ($windows.Count -eq 0) { return ,@() }
+    $sites = @($State.ScheduleSites | Where-Object { $_ })
+    if ($sites.Count -eq 0) { $sites = @($script:DefaultScheduleSites) }
+    $now = $LocalNow.Hour * 60 + $LocalNow.Minute
+    foreach ($w in $windows) {
+        $m = Get-ScheduleMinutes $w
+        if (-not $m) { continue }
+        $inside = $false
+        if ($m.Start -lt $m.End) { $inside = ($now -ge $m.Start -and $now -lt $m.End) }
+        else { $inside = ($now -ge $m.Start -or $now -lt $m.End) }
+        if ($inside) { return ,[string[]]$sites }
+    }
+    return ,@()
+}
+
+function Get-LocalNow { [DateTime]::Now }
+
+# The state used for the hosts block: the lock's own sites, plus the scheduled sites that are on now.
+function Get-HostsState($State) {
+    $active = Get-ActiveScheduleSites $State (Get-LocalNow)
+    $extra = @(@($State.ExtraSites | Where-Object { $_ }) + @($active | Where-Object { $_ }))
+    return [pscustomobject]@{ ExtraSites = [string[]]$extra }
+}
+
+# Windows typed in one box, separated by spaces or commas, e.g. "17:00-19:00, 21:00-22:00".
+function Get-SchedulesFromText([string]$Text) {
+    $valid = New-Object 'System.Collections.Generic.List[string]'
+    $invalid = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($tok in @(([string]$Text) -split '[\s,;]+' | Where-Object { $_ })) {
+        $n = ConvertTo-ScheduleWindow $tok
+        if ($n) { if (-not $valid.Contains($n)) { $valid.Add($n) } }
+        else { $invalid.Add($tok) }
+    }
+    return [pscustomobject]@{ Valid = [string[]]$valid.ToArray(); Invalid = [string[]]$invalid.ToArray() }
+}
+
+# For the report: "17:00-19:00 (youtube.com, ...)", plus "blocking now" if a window is open.
+function Format-Schedule($State, [DateTime]$LocalNow) {
+    $w = @($State.Schedules | Where-Object { $_ })
+    if ($w.Count -eq 0) { return 'none' }
+    $s = @($State.ScheduleSites | Where-Object { $_ })
+    if ($s.Count -eq 0) { $s = @($script:DefaultScheduleSites) }
+    $text = (($w -join ', ') + ' (' + ($s -join ', ') + ')')
+    $active = Get-ActiveScheduleSites $State $LocalNow
+    if (@($active | Where-Object { $_ }).Count -gt 0) { $text += ' - blocking NOW' }
+    return $text
 }
 
 # ---------------------------------------------------------------- block list + hosts file
@@ -1568,7 +1683,7 @@ function Invoke-EnforceCycle([scriptblock]$NetTime = { Get-NetworkUtc }) {
         # TEST BUILD ONLY: the test switch is off, so no blocking layer is applied.
         Invoke-Step 'test off'   { Clear-Blocking }
     } else {
-        Invoke-Step 'hosts file' { if (Ensure-Hosts $st) { $script:NeedFlush = $true } }
+        Invoke-Step 'hosts file' { if (Ensure-Hosts (Get-HostsState $st)) { $script:NeedFlush = $true } }
         Invoke-Step 'DNS filter' { if (Ensure-Dns $st) { $script:NeedFlush = $true } }
         Invoke-Step 'browsers'   { Ensure-Policies }
         Invoke-Step 'apps'       { Stop-BlockedApps $st }
@@ -1766,7 +1881,8 @@ function Start-Helper {
 # ---------------------------------------------------------------- control panel
 # Delay mode: $UnlockUtc = a date long past (2020-01-01) and $DelayHours > 0. $UserSid: the account apps and words are blocked for.
 function Install-FocusGuard([DateTime]$UnlockUtc, [string]$Level, [string[]]$Sites, [int]$DelayHours = 0,
-                            [string[]]$Apps = @(), [string[]]$Words = @(), [string]$UserSid = '') {
+                            [string[]]$Apps = @(), [string[]]$Words = @(), [string]$UserSid = '',
+                            [string[]]$Schedules = @(), [string[]]$ScheduleSites = @()) {
     if ($DelayHours -lt 0) { $DelayHours = 0 }
     if ($DelayHours -gt $script:MaxDelayHours) { $DelayHours = $script:MaxDelayHours }
     foreach ($d in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -1786,7 +1902,8 @@ function Install-FocusGuard([DateTime]$UnlockUtc, [string]$Level, [string[]]$Sit
     Save-State ([pscustomobject]@{ UnlockUtc = $UnlockUtc; Level = $Level; ExtraSites = [string[]]@($Sites); InstalledUtc = (Get-UtcNow)
                                    DelayHours = $DelayHours; PendingStartUtc = $null
                                    BlockedApps = [string[]]@($Apps | Where-Object { $_ }); BlockedWords = [string[]]@($Words | Where-Object { $_ })
-                                   ProtectedUsers = [string[]]@($UserSid | Where-Object { $_ }) })
+                                   ProtectedUsers = [string[]]@($UserSid | Where-Object { $_ })
+                                   Schedules = [string[]]@($Schedules | Where-Object { $_ }); ScheduleSites = [string[]]@($ScheduleSites | Where-Object { $_ }) })
     New-DesktopShortcut
     $how = $(if ($DelayHours -gt 0) { "time delay of $DelayHours hours" } else { "locked until $(Format-Utc $UnlockUtc)" })
     Write-Log "installed: $how, level $Level, $(@($Apps).Count) apps, $(@($Words).Count) own words"
@@ -1926,6 +2043,7 @@ function Get-ProtectionReport($State) {
     $rows.Add(($fmt -f 'Blocked apps', $(if ($na -gt 0) { "$na (only for your account)" } else { 'none' })))
     $nw = @($State.BlockedWords).Count
     $rows.Add(($fmt -f 'Blocked words', $(if ($nw -gt 0) { "built-in + $nw of yours" } else { 'built-in list' })))
+    $rows.Add(($fmt -f 'Schedule', (Format-Schedule $State (Get-LocalNow))))
     $tOk = 0
     try {
         $root = (Get-TaskService).GetFolder('\')
@@ -2023,6 +2141,7 @@ function Update-Panel([switch]$Quiet) {
             $ui.TabSites.Text = 'Sites'
             $ui.TabApps.Text = 'Apps'
             $ui.TabWords.Text = 'Words'
+            $ui.TabSched.Text = 'Schedule'
             $ui.Apply.Text = 'Start lock'
         }
         $ui.Uninstall.Text = 'Uninstall'
@@ -2063,6 +2182,7 @@ function Update-Panel([switch]$Quiet) {
         $ui.TabSites.Text = 'Sites (' + @($st.ExtraSites).Count + ')'
         $ui.TabApps.Text = 'Apps (' + @($st.BlockedApps).Count + ')'
         $ui.TabWords.Text = 'Words (' + @($st.BlockedWords).Count + ')'
+        $ui.TabSched.Text = 'Schedule (' + @($st.Schedules).Count + ')'
         if ($st.Level -eq 'Strict') { $ui.Strict.Checked = $true; $ui.Std.Enabled = $false } else { $ui.Std.Enabled = $true }
         $ui.Uninstall.Enabled = $true
         if ($script:TestBuild -and $ui.TestToggle) { $ui.TestToggle.Text = $(if (Test-BlockingOff) { 'TEST: blocking OFF - turn on' } else { 'TEST: blocking ON - turn off' }) }
@@ -2072,7 +2192,8 @@ function Update-Panel([switch]$Quiet) {
     Update-LockTypeControls
 }
 
-function Invoke-StartLock([string]$Level, [string[]]$Sites, [string[]]$Apps, [string[]]$Words) {
+function Invoke-StartLock([string]$Level, [string[]]$Sites, [string[]]$Apps, [string[]]$Words,
+                         [string[]]$Schedules = @(), [string[]]$ScheduleSites = @()) {
     $ui = $script:ui
     $delay = 0
     $unlock = Get-UtcNow
@@ -2094,6 +2215,7 @@ function Invoke-StartLock([string]$Level, [string[]]$Sites, [string[]]$Apps, [st
     $lines.Add("Level: $Level")
     if (@($Apps).Count -gt 0) { $lines.Add('Blocked apps: ' + (@($Apps) -join ', ')) }
     if (@($Words).Count -gt 0) { $lines.Add('Your blocked words: ' + (@($Words) -join ', ')) }
+    if (@($Schedules).Count -gt 0) { $lines.Add('Scheduled blocking: ' + (@($Schedules) -join ', ') + ' (' + ((@($ScheduleSites) + @($script:DefaultScheduleSites) | Where-Object { $_ } | Select-Object -First 3) -join ', ') + ')') }
     $lines.Add('Apps and words will be blocked for: ' + (Get-AccountName $sid))
     if ((@($Apps).Count + @($Words).Count) -gt 0) { $lines.Add("You can't unblock these until the lock ends.") }
     $lines.Add('')
@@ -2101,7 +2223,7 @@ function Invoke-StartLock([string]$Level, [string[]]$Sites, [string[]]$Apps, [st
     if ((Show-Msg ($lines.ToArray() -join "`r`n") 'Warning' 'YesNo') -ne 'Yes') { return }
     Set-Busy $true 'Setting up... downloading the latest block list (can take a minute).'
     $err = $null
-    try { Install-FocusGuard -UnlockUtc $unlock -Level $Level -Sites $Sites -DelayHours $delay -Apps $Apps -Words $Words -UserSid $sid }
+    try { Install-FocusGuard -UnlockUtc $unlock -Level $Level -Sites $Sites -DelayHours $delay -Apps $Apps -Words $Words -UserSid $sid -Schedules $Schedules -ScheduleSites $ScheduleSites }
     catch { $err = $_.Exception.Message }
     Set-Busy $false
     if ($err) {
@@ -2112,6 +2234,8 @@ function Invoke-StartLock([string]$Level, [string[]]$Sites, [string[]]$Apps, [st
         $ui.Sites.Text = ''
         $ui.Apps.Text = ''
         $ui.Words.Text = ''
+        $ui.Schedule.Text = ''
+        $ui.ScheduleSites.Text = ''
         $done = $(if ($delay -gt 0) { 'Done. FocusGuard is on.' } else { "Done. Adult sites are blocked until $(Format-Local $unlock)." })
         [void](Show-Msg ($done + "`r`n`r`nRestart your browsers so they pick up the new settings. The FocusGuard shortcut on your desktop shows the status." + $extra) 'Information')
     }
@@ -2123,6 +2247,18 @@ function Invoke-ApplyClick {
     $sites = Get-SitesFromText $ui.Sites.Text
     $apps = Get-AppsFromText $ui.Apps.Text
     $words = Get-WordsFromText $ui.Words.Text
+    $scheds = Get-SchedulesFromText $ui.Schedule.Text
+    $schedSites = Get-SitesFromText $ui.ScheduleSites.Text
+    if ($scheds.Invalid.Count -gt 0) {
+        $ui.Tabs.SelectedTab = $ui.TabSched
+        [void](Show-Msg ("These times can't be used:`r`n`r`n" + ($scheds.Invalid -join "`r`n") + "`r`n`r`nUse 24-hour times like 17:00-19:00.") 'Warning')
+        return
+    }
+    if ($schedSites.Invalid.Count -gt 0) {
+        $ui.Tabs.SelectedTab = $ui.TabSched
+        [void](Show-Msg ("These sites can't be used:`r`n`r`n" + ($schedSites.Invalid -join "`r`n") + "`r`n`r`nType website addresses like youtube.com.") 'Warning')
+        return
+    }
     if ($sites.Invalid.Count -gt 0) {
         $ui.Tabs.SelectedTab = $ui.TabSites
         [void](Show-Msg ("These don't look like website addresses:`r`n`r`n" + ($sites.Invalid -join "`r`n") + "`r`n`r`nFix or remove them and try again.") 'Warning')
@@ -2140,7 +2276,7 @@ function Invoke-ApplyClick {
     }
     $level = $(if ($ui.Strict.Checked) { 'Strict' } else { 'Standard' })
     $st = Read-State
-    if (-not $st) { Invoke-StartLock $level $sites.Valid $apps.Valid $words.Valid; return }
+    if (-not $st) { Invoke-StartLock $level $sites.Valid $apps.Valid $words.Valid $scheds.Valid $schedSites.Valid; return }
 
     $req = @{}
     $changes = New-Object 'System.Collections.Generic.List[string]'
@@ -2169,6 +2305,10 @@ function Invoke-ApplyClick {
     if ($newApps.Count -gt 0) { $req.AddApps = [string[]]$newApps; $changes.Add('Also block apps: ' + ($newApps -join ', ')) }
     $newWords = @($words.Valid | Where-Object { @($st.BlockedWords) -notcontains $_ })
     if ($newWords.Count -gt 0) { $req.AddWords = [string[]]$newWords; $changes.Add('Also block words: ' + ($newWords -join ', ')) }
+    $newScheds = @($scheds.Valid | Where-Object { @($st.Schedules) -notcontains $_ })
+    if ($newScheds.Count -gt 0) { $req.AddSchedules = [string[]]$newScheds; $changes.Add('Schedule: ' + ($newScheds -join ', ')) }
+    $newSchedSites = @($schedSites.Valid | Where-Object { @($st.ScheduleSites) -notcontains $_ })
+    if ($newSchedSites.Count -gt 0) { $req.AddScheduleSites = [string[]]$newSchedSites; $changes.Add('Schedule sites: ' + ($newSchedSites -join ', ')) }
     if ($changes.Count -eq 0) {
         [void](Show-Msg 'Nothing to change. Make the lock longer, pick Strict, or add sites, apps or words.' 'Information')
         return
@@ -2185,6 +2325,8 @@ function Invoke-ApplyClick {
         $ui.Sites.Text = ''
         $ui.Apps.Text = ''
         $ui.Words.Text = ''
+        $ui.Schedule.Text = ''
+        $ui.ScheduleSites.Text = ''
         if ($done) { [void](Show-Msg 'Applied.' 'Information') }
         else { [void](Show-Msg 'Saved. It will be applied within a minute.' 'Information') }
     }
@@ -2368,6 +2510,11 @@ function Show-Panel {
     $ui.TabWords = New-TabPage $ui.Tabs 'Words'
     $ui.WordsLbl = New-Ctl 'Label' $ui.TabWords 4 4 470 16 ''
     $ui.Words = New-ListBox $ui.TabWords 4 22 472 48
+    $ui.TabSched = New-TabPage $ui.Tabs 'Schedule'
+    $ui.SchedLbl = New-Ctl 'Label' $ui.TabSched 4 4 470 16 'Times to block, e.g. 17:00-19:00 (PC time). Separate with commas.'
+    $ui.Schedule = New-Ctl 'TextBox' $ui.TabSched 4 22 472 22 ''
+    $ui.SchedSitesLbl = New-Ctl 'Label' $ui.TabSched 4 48 470 16 'Sites to block in those times (blank = YouTube). Separate with commas.'
+    $ui.ScheduleSites = New-Ctl 'TextBox' $ui.TabSched 4 66 472 22 ''
 
     $ui.Apply = New-Ctl 'Button' $grp 14 206 150 30 'Start lock'
     $ui.Rule = New-Ctl 'Label' $grp 172 206 334 32 'You can make it longer or stricter later - never shorter or weaker.'

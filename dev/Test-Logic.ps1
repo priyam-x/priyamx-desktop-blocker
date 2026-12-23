@@ -176,7 +176,7 @@ function New-State([int]$Delay = 48, $Pending = $null, $Unlock = $null) {
     if ($null -eq $Unlock) { $Unlock = New-Utc 2027 1 1 }
     [pscustomobject]@{ UnlockUtc = $Unlock; Level = 'Standard'; ExtraSites = [string[]]@(); InstalledUtc = $Unlock
                        DelayHours = $Delay; PendingStartUtc = $Pending; BlockedApps = [string[]]@(); BlockedWords = [string[]]@()
-                       ProtectedUsers = [string[]]@('S-1-5-21-1') }
+                       ProtectedUsers = [string[]]@('S-1-5-21-1'); Schedules = [string[]]@(); ScheduleSites = [string[]]@() }
 }
 $t0 = New-Utc 2027 3 1 12
 $p = New-State 48 $t0
@@ -441,6 +441,40 @@ $script:TrustRequests = $true
 [void](Invoke-TestInbox $u @{ StartDelay = $true } { $t0 })
 Assert-Equal 'owner: administrator request is applied' (Format-Utc $u.PendingStartUtc) (Format-Utc $t0)
 Assert-Equal 'heartbeat is written to beat\, not the inbox' (Split-Path -Parent (Get-HelperBeatPath 'S-1-5-21-1')) $script:BeatDir
+
+# ---------------------------------------------------------------- scheduled blocking
+Assert-Equal 'schedule: valid windows' @((ConvertTo-ScheduleWindow '17:00-19:00'), (ConvertTo-ScheduleWindow ' 22:00-02:00 ')) @('17:00-19:00', '22:00-02:00')
+Assert-Equal 'schedule: bad windows refused' @((ConvertTo-ScheduleWindow '25:00-26:00'), (ConvertTo-ScheduleWindow '17:00-17:00'), (ConvertTo-ScheduleWindow '5pm-7pm'), (ConvertTo-ScheduleWindow '17:60-18:00'), (ConvertTo-ScheduleWindow '17:00')) @($null, $null, $null, $null, $null)
+$script:FakeLocal = [DateTime]::new(2027, 1, 5, 17, 30, 0)
+function Get-LocalNow { return $script:FakeLocal }
+$sch = New-State 48
+$sch.Schedules = [string[]]@('17:00-19:00')
+Assert-Equal 'schedule: sites blocked inside the window (defaults to YouTube)' ((Get-ActiveScheduleSites $sch $script:FakeLocal) -contains 'youtube.com') $true
+Assert-Equal 'schedule: not blocked at 19:00 (end is exclusive)' (Get-ActiveScheduleSites $sch ([DateTime]::new(2027, 1, 5, 19, 0, 0))).Count 0
+Assert-Equal 'schedule: not blocked before the window' (Get-ActiveScheduleSites $sch ([DateTime]::new(2027, 1, 5, 16, 59, 0))).Count 0
+$night = New-State 48
+$night.Schedules = [string[]]@('22:00-02:00')
+Assert-Equal 'schedule: window across midnight, 23:30 (3 default sites)' (Get-ActiveScheduleSites $night ([DateTime]::new(2027, 1, 5, 23, 30, 0))).Count 3
+Assert-Equal 'schedule: window across midnight, 01:00' (Get-ActiveScheduleSites $night ([DateTime]::new(2027, 1, 6, 1, 0, 0))).Count 3
+Assert-Equal 'schedule: window across midnight, 03:00 not blocked' (Get-ActiveScheduleSites $night ([DateTime]::new(2027, 1, 6, 3, 0, 0))).Count 0
+$sch.ScheduleSites = [string[]]@('youtube.com', 'vimeo.com')
+Assert-Equal 'schedule: his own sites are used' (Get-ActiveScheduleSites $sch $script:FakeLocal) @('youtube.com', 'vimeo.com')
+$script:FakeLocal = [DateTime]::new(2027, 1, 5, 17, 30, 0)
+Assert-Equal 'schedule: hosts state adds the active sites' ((Get-HostsState $sch).ExtraSites -contains 'vimeo.com') $true
+Assert-Equal 'schedule: hosts state keeps the lock sites' ((Get-HostsState (New-State 48)).ExtraSites.Count) 0
+$script:FakeLocal = [DateTime]::new(2027, 1, 5, 20, 0, 0)
+Assert-Equal 'schedule: hosts state drops the sites when the window ends' ((Get-HostsState $sch).ExtraSites.Count) 0
+# Inbox: windows and sites are only added, capped, and checked.
+$sx = New-State 48
+[void](Invoke-TestInbox $sx @{ AddSchedules = @('17:00-19:00', 'bad', '17:00-19:00') } { $null })
+Assert-Equal 'schedule inbox: valid window added once, bad ones skipped' @($sx.Schedules) @('17:00-19:00')
+[void](Invoke-TestInbox $sx @{ AddScheduleSites = @('youtube.com', 'google.com', 'localhost') } { $null })
+Assert-Equal 'schedule inbox: only valid sites (google.com is a time-check site)' @($sx.ScheduleSites) @('youtube.com')
+$many = New-State 48
+[void](Invoke-TestInbox $many @{ AddSchedules = @(1..12 | ForEach-Object { '{0:00}:00-{0:00}:30' -f $_ }) } { $null })
+Assert-Equal 'schedule inbox: at most 10 windows' @($many.Schedules).Count 10
+Assert-Equal 'schedule report: shows the window and blocking now' ((Format-Schedule $sch ([DateTime]::new(2027, 1, 5, 17, 30, 0))) -like '*blocking NOW*') $true
+Assert-Equal 'schedule report: none when no windows' (Format-Schedule (New-State 48) $script:FakeLocal) 'none'
 
 # ---------------------------------------------------------------- TEST BUILD switch (ignored in the release build)
 $script:TestBuild = $false
