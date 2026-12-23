@@ -75,6 +75,16 @@ Section "FocusGuard" SecMain
 
   WriteUninstaller "$INSTDIR\Uninstall-FocusGuard-Setup.exe"
 
+  ; A signed release: the update package goes to ProgramData\FocusGuard\update. The guard checks the
+  ; signature and applies it in place (no reinstall, lock settings kept).
+  !if /FileExists "${SRC}\FocusGuard.sig"
+    CreateDirectory "$COMMONAPPDATA\FocusGuard\update"
+    SetOutPath "$COMMONAPPDATA\FocusGuard\update"
+    File "${SRC}\FocusGuard.ps1"
+    File "${SRC}\FocusGuard.sig"
+    SetOutPath "$INSTDIR"
+  !endif
+
   CreateDirectory "$SMPROGRAMS\${APPNAME}"
   CreateShortCut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\FocusGuard.bat" "" "" 0 SW_SHOWNORMAL "" "Open FocusGuard"
   CreateShortCut "$SMPROGRAMS\${APPNAME}\README.lnk" "$INSTDIR\README.txt"

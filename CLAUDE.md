@@ -321,3 +321,11 @@ option B "Easy setup", but he paused it to do the PC first.)
 - Cause (most likely, not tested on Windows): the scheduled tasks started powershell.exe directly. With Windows Terminal as the default terminal, `-WindowStyle Hidden` is ignored, and the guard runs every minute.
 - Fix: tasks now start `conhost.exe --headless powershell.exe ...`. Tasks from older builds are re-registered by the guard on its next run (`Ensure-Tasks` checks for `--headless`).
 - Stop-gap for a PC on an old build: Windows Settings > System > For developers > Terminal > "Windows Console Host" (not verified in this session; menu names may differ).
+
+## Verified in-place updates (added 23 Dec 2026, version 1.1)
+
+- The setup of a signed release puts `FocusGuard.ps1` + `FocusGuard.sig` in `ProgramData\FocusGuard\update`. Each guard run calls `Install-VerifiedUpdate`: it checks the RSA-SHA256 signature against `$script:UpdatePublicKey` and requires a newer version. Then it replaces both protected copies, sets `ScriptHash`, and keeps config, registry and lock. A bad or old package is deleted.
+- `$script:UpdatePublicKey` is EMPTY in this build, so every update is refused until the owner sets it (fail closed).
+- Owner steps: run `dev\make-signing-key.ps1` once (writes `signing\private-key.xml`, never commit or share it), send only the public key text, the developer puts it in `$script:UpdatePublicKey`. For each release: bump `$script:Version`, run `dev\sign-release.ps1`, run `installer\build.sh release OUTDIR`.
+- The copy installed from 1.0 cannot update itself in place. Only installs of 1.1 (and later) can take signed updates. Installing 1.1 itself needs the lock to end first (ScriptHash rule).
+- Not tested on Windows: the RSA verification (RSACryptoServiceProvider) and the in-place copy. Logic tests use a stub for the signature check.

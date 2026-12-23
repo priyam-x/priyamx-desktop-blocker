@@ -479,6 +479,37 @@ Assert-Equal 'schedule inbox: at most 10 windows' @($many.Schedules).Count 10
 Assert-Equal 'schedule report: shows the window and blocking now' ((Format-Schedule $sch ([DateTime]::new(2027, 1, 5, 17, 30, 0))) -like '*blocking NOW*') $true
 Assert-Equal 'schedule report: none when no windows' (Format-Schedule (New-State 48) $script:FakeLocal) 'none'
 
+# ---------------------------------------------------------------- verified in-place update
+Assert-Equal 'update: version read from the script text' (Get-ScriptVersion "`$script:Version = '1.2'`r`n") ([version]'1.2')
+Assert-Equal 'update: no public key = every update refused (fail closed)' (Test-UpdateSignature ([byte[]]@(1, 2)) ([byte[]]@(3))) $false
+$script:UpdateDir = Join-Path $script:TestDir 'update'
+[void](New-Item -ItemType Directory -Force -Path $script:UpdateDir)
+$script:AppScript = Join-Path $script:TestDir 'app-copy.ps1'
+$script:DataScript = Join-Path $script:TestDir 'data-copy.ps1'
+Set-Content -LiteralPath $script:AppScript -Value "old" -Encoding ASCII
+Set-Content -LiteralPath $script:DataScript -Value "old" -Encoding ASCII
+$script:SigOk = $true
+function Test-UpdateSignature([byte[]]$Data, [byte[]]$Signature) { return $script:SigOk }
+function Put-Update([string]$Version, [string]$Body = '') {
+    [IO.File]::WriteAllText((Join-Path $script:UpdateDir 'FocusGuard.ps1'), "`$script:Version = '$Version'`r`n$Body", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $script:UpdateDir 'FocusGuard.sig'), 'AAAA', [Text.Encoding]::ASCII)
+}
+Put-Update '1.2' 'new'
+Assert-Equal 'update: signed newer version is applied' (Install-VerifiedUpdate) $true
+Assert-Equal 'update: both copies replaced' @((Get-Content -LiteralPath $script:AppScript -Raw).Contains("'1.2'"), (Get-Content -LiteralPath $script:DataScript -Raw).Contains("'1.2'")) @($true, $true)
+Assert-Equal 'update: package removed after use' (Test-Path -LiteralPath (Join-Path $script:UpdateDir 'FocusGuard.ps1')) $false
+Put-Update '1.1'
+Assert-Equal 'update: same version is not applied' (Install-VerifiedUpdate) $false
+Put-Update '1.0'
+Assert-Equal 'update: older version (rollback) is not applied' (Install-VerifiedUpdate) $false
+$script:SigOk = $false
+Put-Update '1.3'
+Assert-Equal 'update: bad signature is not applied' (Install-VerifiedUpdate) $false
+Assert-Equal 'update: bad package removed' (Test-Path -LiteralPath (Join-Path $script:UpdateDir 'FocusGuard.sig')) $false
+Assert-Equal 'update: nothing to do = no change' (Install-VerifiedUpdate) $false
+$script:SigOk = $true
+Remove-Item -LiteralPath $script:AppScript, $script:DataScript -Force
+
 # ---------------------------------------------------------------- TEST BUILD switch (ignored in the release build)
 $script:TestBuild = $false
 Set-TestBlocking $true

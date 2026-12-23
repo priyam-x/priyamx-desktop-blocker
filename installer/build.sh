@@ -15,6 +15,7 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 cp "$ROOT/FocusGuard.ps1" "$ROOT/FocusGuard.bat" "$ROOT/blocklist.txt" "$ROOT/README.txt" "$STAGE/"
+[ -f "$ROOT/FocusGuard.sig" ] && cp "$ROOT/FocusGuard.sig" "$STAGE/" || true
 mkdir -p "$OUT"
 
 case "$MODE" in

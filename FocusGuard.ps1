@@ -40,7 +40,7 @@ if ($Mode -ne 'Lib' -and [Environment]::Is64BitOperatingSystem -and -not [Enviro
 $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------- settings
-$script:Version    = '1.0'
+$script:Version    = '1.1'
 $script:SysRoot    = $(if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' })
 $script:ProgFiles  = $(if ($env:ProgramW6432) { $env:ProgramW6432 } elseif ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' })
 $script:ProgData   = $(if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' })
@@ -48,6 +48,10 @@ $script:AppDir     = Join-Path $script:ProgFiles 'FocusGuard'
 $script:DataDir    = Join-Path $script:ProgData 'FocusGuard'
 $script:InboxDir   = Join-Path $script:DataDir 'inbox'
 $script:BeatDir    = Join-Path $script:DataDir 'beat'   # helper heartbeats (users may write here)
+# Verified in-place updates: the setup puts FocusGuard.ps1 + FocusGuard.sig here (users may write).
+$script:UpdateDir  = Join-Path $script:DataDir 'update'
+# Public key for update signatures (RSA XML, made by dev\make-signing-key.ps1). Empty = updates refused.
+$script:UpdatePublicKey = ''
 # TEST BUILD ONLY. installer\build.sh sets this line to $true for the test installer. In the release
 # build it stays $false, and then the test switch below does nothing at all.
 $script:TestBuild  = $false
@@ -1123,7 +1127,7 @@ function Get-NetworkUtc {
 
 # ---------------------------------------------------------------- files and lock-down
 function Ensure-Files {
-    foreach ($dir in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir)) {
+    foreach ($dir in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir, $script:UpdateDir)) {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     }
     $self = $PSCommandPath
@@ -1202,6 +1206,8 @@ function Invoke-Lockdown {
     [void](Invoke-Native $script:Icacls @($script:InboxDir, '/grant', '*S-1-5-32-544:(OI)(CI)M', '/C', '/Q'))
     # Signed-in users may write only their heartbeat, in its own folder.
     [void](Invoke-Native $script:Icacls @($script:BeatDir, '/grant', '*S-1-5-11:(OI)(CI)M', '/C', '/Q'))
+    # Update packages: users may drop one here; the signature decides (see Install-VerifiedUpdate).
+    [void](Invoke-Native $script:Icacls @($script:UpdateDir, '/grant', '*S-1-5-11:(OI)(CI)M', '/C', '/Q'))
     Lock-HostsFile
     Invoke-Step 'registry lock' { Lock-RegKey }
     Set-RegValue 'LockdownUtc' (Format-Utc (Get-UtcNow))
@@ -1604,6 +1610,53 @@ function Clear-Blocking {
     Remove-Policies
 }
 
+# ---------------------------------------------------------------- verified in-place update
+# The guard replaces its own copies only for an update that is (1) signed with the developer's
+# private key, checked here against the public key in this script, (2) newer than this version.
+# Lock settings are not touched. Without a public key, every update is refused.
+function Get-ScriptVersion([string]$Text) {
+    $m = [regex]::Match($Text, '(?m)^\$script:Version\s*=\s*.([0-9.]+).')
+    if (-not $m.Success) { return $null }
+    try { return [version]$m.Groups[1].Value } catch { return $null }
+}
+
+function Test-UpdateSignature([byte[]]$Data, [byte[]]$Signature) {
+    if (-not $script:UpdatePublicKey) { return $false }
+    try {
+        $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+        $rsa.FromXmlString($script:UpdatePublicKey)
+        return [bool]$rsa.VerifyData($Data, 'SHA256', $Signature)
+    } catch { return $false }
+}
+
+# Each guard run: applies an update package from the update folder, or removes it if it is not valid.
+function Install-VerifiedUpdate {
+    $new = Join-Path $script:UpdateDir 'FocusGuard.ps1'
+    $sigPath = Join-Path $script:UpdateDir 'FocusGuard.sig'
+    if (-not (Test-Path -LiteralPath $new) -and -not (Test-Path -LiteralPath $sigPath)) { return $false }
+    $applied = $false
+    $why = ''
+    try {
+        if (-not (Test-Path -LiteralPath $new) -or -not (Test-Path -LiteralPath $sigPath)) { throw 'the package is incomplete' }
+        $data = [IO.File]::ReadAllBytes($new)
+        $sig = [Convert]::FromBase64String(([IO.File]::ReadAllText($sigPath)).Trim())
+        $ver = Get-ScriptVersion ([Text.Encoding]::ASCII.GetString($data))
+        if (-not (Test-UpdateSignature $data $sig)) { $why = 'the signature is not valid' }
+        elseif (-not $ver) { $why = 'the version was not found' }
+        elseif ($ver -le [version]$script:Version) { $why = "version $ver is not newer than $($script:Version)" }
+        else {
+            # Copy first, then record the new hash: if the copy fails, the old hash still matches the old copies.
+            foreach ($dst in @($script:AppScript, $script:DataScript)) { [IO.File]::WriteAllBytes($dst, $data) }
+            Set-RegValue 'ScriptHash' ((Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash)
+            $applied = $true
+            Write-Log "updated in place to version $ver (lock settings unchanged)"
+        }
+    } catch { $why = $_.Exception.Message }
+    if (-not $applied) { Write-Log "update not applied: $why" }
+    foreach ($f in @($new, $sigPath)) { try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch { } }
+    return $applied
+}
+
 # ---------------------------------------------------------------- guard cycle
 function Enter-Lock([int]$WaitMs) {
     try {
@@ -1679,6 +1732,7 @@ function Invoke-EnforceCycle([scriptblock]$NetTime = { Get-NetworkUtc }) {
 
     Save-State $st
     $script:NeedFlush = $false
+    Invoke-Step 'update'     { [void](Install-VerifiedUpdate) }
     Invoke-Step 'files'      { Ensure-Files }
     Invoke-Step 'tasks'      { Ensure-Tasks $st }
     Invoke-Step 'block list' { Update-Blocklist }
@@ -1888,7 +1942,7 @@ function Install-FocusGuard([DateTime]$UnlockUtc, [string]$Level, [string[]]$Sit
                             [string[]]$Schedules = @(), [string[]]$ScheduleSites = @()) {
     if ($DelayHours -lt 0) { $DelayHours = 0 }
     if ($DelayHours -gt $script:MaxDelayHours) { $DelayHours = $script:MaxDelayHours }
-    foreach ($d in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    foreach ($d in @($script:AppDir, $script:DataDir, $script:InboxDir, $script:BeatDir, $script:UpdateDir)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
     foreach ($dst in @($script:AppScript, $script:DataScript)) {
         if ($dst -ine $PSCommandPath) { Copy-Item -LiteralPath $PSCommandPath -Destination $dst -Force }
     }
