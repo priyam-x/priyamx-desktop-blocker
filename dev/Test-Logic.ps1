@@ -279,6 +279,9 @@ Assert-Equal 'helper task: his account in principal and logon trigger' @($x.Task
 Assert-Equal 'helper task: restarts every minute' $x.Task.Triggers.TimeTrigger.Repetition.Interval 'PT1M'
 Assert-Equal 'helper task: runs the script in Helper mode' ($x.Task.Actions.Exec.Arguments -like '*-File "C:\Program Files\FocusGuard\FocusGuard.ps1" -Mode Helper') $true
 Assert-Equal 'helper task: description names the account' ($x.Task.RegistrationInfo.Description -like '*user=S-1-5-21-9') $true
+Assert-Equal 'helper task: started through conhost --headless (no window)' @(([string]$x.Task.Actions.Exec.Command -like '*conhost.exe'), ($x.Task.Actions.Exec.Arguments -like '--headless *powershell.exe*-Mode Helper')) @($true, $true)
+$g = [xml](Get-TaskXml 'C:\Program Files\FocusGuard\FocusGuard.ps1' 'desc')
+Assert-Equal 'guard task: started through conhost --headless (no window)' @(([string]$g.Task.Actions.Exec.Command -like '*conhost.exe'), ($g.Task.Actions.Exec.Arguments -like '--headless *powershell.exe*-Mode Enforce')) @($true, $true)
 Assert-Equal 'helper task names' @((Get-HelperTaskName 0), (Get-HelperTaskName 1)) @('FocusGuard Helper', 'FocusGuard Helper 2')
 
 Assert-Equal 'app filter: blocked names' (Get-AppProcessFilter (New-BlockState)) "Name='telegram.exe' OR Name='notepad.exe' OR Name='explorer.exe'"

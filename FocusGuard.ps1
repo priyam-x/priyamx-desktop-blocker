@@ -452,7 +452,8 @@ function Get-TaskService {
 # Each guard task runs every 2 minutes; the two are offset by 1 minute, so one of them runs every minute.
 function Get-TaskXml([string]$ScriptPath, [string]$Description, [string]$StartTime = '00:00:00', [switch]$NoTriggers) {
     $ps = Join-Path $script:SysRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $taskArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode Enforce' -f $ScriptPath
+    $host_ = Join-Path $script:SysRoot 'System32\conhost.exe'
+    $taskArgs = '--headless "{1}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode Enforce' -f $ScriptPath, $ps
     $triggers = ''
     if (-not $NoTriggers) {
         $triggers = @"
@@ -506,7 +507,7 @@ $triggers
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$([Security.SecurityElement]::Escape($ps))</Command>
+      <Command>$([Security.SecurityElement]::Escape($host_))</Command>
       <Arguments>$([Security.SecurityElement]::Escape($taskArgs))</Arguments>
     </Exec>
   </Actions>
@@ -538,7 +539,8 @@ function Get-HelperTaskDescription([string]$Sid) {
 # and is started again within a minute if it's ended.
 function Get-HelperTaskXml([string]$ScriptPath, [string]$UserSid) {
     $ps = Join-Path $script:SysRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $taskArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "{0}" -Mode Helper' -f $ScriptPath
+    $host_ = Join-Path $script:SysRoot 'System32\conhost.exe'
+    $taskArgs = '--headless "{1}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File "{0}" -Mode Helper' -f $ScriptPath, $ps
     $sid = [Security.SecurityElement]::Escape($UserSid)
     return @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -589,7 +591,7 @@ function Get-HelperTaskXml([string]$ScriptPath, [string]$UserSid) {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$([Security.SecurityElement]::Escape($ps))</Command>
+      <Command>$([Security.SecurityElement]::Escape($host_))</Command>
       <Arguments>$([Security.SecurityElement]::Escape($taskArgs))</Arguments>
     </Exec>
   </Actions>
@@ -637,7 +639,8 @@ function Ensure-Tasks($State) {
             $t = $root.GetTask($d.Name)
             $argsOk = $false
             foreach ($a in $t.Definition.Actions) {
-                if ([string]$a.Arguments -and ([string]$a.Arguments).IndexOf('"' + $d.Script + '"', [StringComparison]::OrdinalIgnoreCase) -ge 0) { $argsOk = $true }
+                # --headless: tasks from older builds ran powershell.exe directly (a window showed up).
+                if ([string]$a.Arguments -and ([string]$a.Arguments).IndexOf('--headless', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and ([string]$a.Arguments).IndexOf('"' + $d.Script + '"', [StringComparison]::OrdinalIgnoreCase) -ge 0) { $argsOk = $true }
             }
             $ok = $t.Enabled -and $argsOk -and ($t.Definition.RegistrationInfo.Description -eq $desc)
         } catch { $ok = $false }
@@ -655,7 +658,7 @@ function Ensure-Tasks($State) {
             $t = $root.GetTask($name)
             $argsOk = $false
             foreach ($a in $t.Definition.Actions) {
-                if (([string]$a.Arguments) -like ('*"' + $script:AppScript + '" -Mode Helper')) { $argsOk = $true }
+                if (([string]$a.Arguments) -like ('*--headless*"' + $script:AppScript + '" -Mode Helper')) { $argsOk = $true }
             }
             $ok = $t.Enabled -and $argsOk -and ($t.Definition.RegistrationInfo.Description -eq (Get-HelperTaskDescription $sid))
         } catch { $ok = $false }

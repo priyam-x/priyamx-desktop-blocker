@@ -314,3 +314,10 @@ option B "Easy setup", but he paused it to do the PC first.)
 - Panel: the **Schedule** tab. Admin requests: `AddSchedules` (max 10 windows) and `AddScheduleSites`. Windows and sites can only be added until the lock ends, like every other list.
 - Known limit: schedule times use the PC clock, not internet time. A user who can change the PC clock can move a window. Standard accounts normally cannot.
 - The phone app (FocusGuardPhone) is a separate project. Its schedule is not part of this repo.
+
+## No PowerShell window (fixed 23 Dec 2026)
+
+- Symptom on his PC: an empty "C:\Windows\System32\WindowsPowerShell..." terminal window kept popping up.
+- Cause (most likely, not tested on Windows): the scheduled tasks started powershell.exe directly. With Windows Terminal as the default terminal, `-WindowStyle Hidden` is ignored, and the guard runs every minute.
+- Fix: tasks now start `conhost.exe --headless powershell.exe ...`. Tasks from older builds are re-registered by the guard on its next run (`Ensure-Tasks` checks for `--headless`).
+- Stop-gap for a PC on an old build: Windows Settings > System > For developers > Terminal > "Windows Console Host" (not verified in this session; menu names may differ).
